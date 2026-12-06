@@ -15,9 +15,6 @@
 	"icon": "assets/sculk-cleaner/icon.png",
 	"environment": "*",
 	"entrypoints": {
-		"main": [
-			"com.example.sculkcleaner.SculkCleaner"
-		],
 		"client": [
 			"com.example.sculkcleaner.client.SculkCleanerClient"
 		]
