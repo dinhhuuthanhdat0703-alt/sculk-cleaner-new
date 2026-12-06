@@ -1,62 +1,62 @@
-package com.example.sculkcleaner;
+package com.example.sculkcleaner.client;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-import net.minecraft.block.Block;
-import net.minecraft.block.Blocks;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.option.KeyBinding;
-import net.minecraft.client.util.InputUtil;
-import net.minecraft.item.HoeItem;
-import net.minecraft.item.Item;
-import net.minecraft.item.PickaxeItem;
-import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
-import net.minecraft.text.Text;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Direction;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.world.item.HoeItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.PickaxeItem;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import org.lwjgl.glfw.GLFW;
 
 public class SculkCleanerClient implements ClientModInitializer {
-    private static KeyBinding toggleKey;
+    private static KeyMapping toggleKey;
     private static boolean enabled = false;
     private static final int RADIUS = 4;
 
     @Override
     public void onInitializeClient() {
-        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.sculkcleaner.toggle",
-                InputUtil.Type.KEYSYM,
+                InputConstants.Type.KEYSYM,
                 GLFW.GLFW_KEY_K,
                 "category.sculkcleaner"
         ));
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            while (toggleKey.wasPressed()) {
+            while (toggleKey.consumeClick()) {
                 enabled = !enabled;
                 if (client.player != null) {
-                    client.player.sendMessage(
-                        Text.literal("Sculk Cleaner: " + (enabled ? "§aBAT" : "§cTAT")),
-                        true
+                    client.player.displayClientMessage(
+                            Component.literal("Sculk Cleaner: " + (enabled ? "§aBAT" : "§cTAT")),
+                            true
                     );
                 }
             }
 
-            if (enabled && client.player != null && client.world != null) {
+            if (enabled && client.player != null && client.level != null) {
                 runCleaner(client);
             }
         });
     }
 
-    private void runCleaner(MinecraftClient client) {
-        if (client.getNetworkHandler() == null) return;
+    private void runCleaner(Minecraft client) {
+        if (client.getConnection() == null) return;
 
-        Item heldItem = client.player.getMainHandStack().getItem();
+        Item heldItem = client.player.getMainHandItem().getItem();
         if (!(heldItem instanceof HoeItem || heldItem instanceof PickaxeItem)) {
             return;
         }
 
-        BlockPos playerPos = client.player.getBlockPos();
+        BlockPos playerPos = client.player.blockPosition();
         int brokenThisTick = 0;
         int maxBlocksPerTick = 3;
 
@@ -65,17 +65,17 @@ public class SculkCleanerClient implements ClientModInitializer {
                 for (int z = -RADIUS; z <= RADIUS; z++) {
                     if (brokenThisTick >= maxBlocksPerTick) return;
 
-                    BlockPos targetPos = playerPos.add(x, y, z);
-                    Block block = client.world.getBlockState(targetPos).getBlock();
+                    BlockPos targetPos = playerPos.offset(x, y, z);
+                    Block block = client.level.getBlockState(targetPos).getBlock();
 
                     if (isSculkBlock(block)) {
-                        client.getNetworkHandler().sendPacket(new PlayerActionC2SPacket(
-                                PlayerActionC2SPacket.Action.START_DESTROY_BLOCK,
+                        client.getConnection().send(new ServerboundPlayerActionPacket(
+                                ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
                                 targetPos,
                                 Direction.UP
                         ));
-                        client.getNetworkHandler().sendPacket(new PlayerActionC2SPacket(
-                                PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK,
+                        client.getConnection().send(new ServerboundPlayerActionPacket(
+                                ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
                                 targetPos,
                                 Direction.UP
                         ));
