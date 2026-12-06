@@ -22,17 +22,21 @@ import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class SculkCleanerClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static boolean enabled = false;
     private static final int RADIUS = 5;
-    private static final double MAX_REACH_SQR = 30.25; // 5.5 block tính từ tầm mắt để khớp giới hạn server
-    private static final int MAX_INSTA_BLOCKS_PER_TICK = 8;
+    private static final double MAX_REACH_SQR = 20.25; // 4.5 block tính từ tầm mắt (chuẩn giới hạn server 1.21.1)
+    private static final int MAX_INSTA_BLOCKS_PER_TICK = 3; // 60 block/giây, tránh bị server chặn gói tin
 
     private static BlockPos currentTarget = null;
     private static float breakProgress = 0.0f;
+    private static final Map<BlockPos, Integer> failCounts = new HashMap<>();
+    private static final Map<BlockPos, Long> ignoredUntil = new HashMap<>();
 
     @Override
     public void onInitializeClient() {
@@ -47,6 +51,8 @@ public class SculkCleanerClient implements ClientModInitializer {
             while (toggleKey.consumeClick()) {
                 enabled = !enabled;
                 resetBreakState();
+                failCounts.clear();
+                ignoredUntil.clear();
                 if (client.player != null) {
                     client.player.displayClientMessage(
                             Component.literal("Auto Miner: " + (enabled ? "§aBAT" : "§cTAT")),
@@ -80,6 +86,9 @@ public class SculkCleanerClient implements ClientModInitializer {
             return;
         }
 
+        long now = System.currentTimeMillis();
+        ignoredUntil.entrySet().removeIf(entry -> now > entry.getValue());
+
         BlockPos playerPos = client.player.blockPosition();
         Vec3 eyePos = client.player.getEyePosition();
         List<BlockPos> allTargets = new ArrayList<>();
@@ -89,6 +98,7 @@ public class SculkCleanerClient implements ClientModInitializer {
             for (int y = -RADIUS; y <= RADIUS; y++) {
                 for (int z = -RADIUS; z <= RADIUS; z++) {
                     BlockPos pos = playerPos.offset(x, y, z);
+                    if (ignoredUntil.containsKey(pos)) continue;
 
                     double dx = (pos.getX() + 0.5) - eyePos.x;
                     double dy = (pos.getY() + 0.5) - eyePos.y;
@@ -101,6 +111,8 @@ public class SculkCleanerClient implements ClientModInitializer {
                         if (pos.getY() > highestY) {
                             highestY = pos.getY();
                         }
+                    } else {
+                        failCounts.remove(pos);
                     }
                 }
             }
@@ -108,10 +120,11 @@ public class SculkCleanerClient implements ClientModInitializer {
 
         if (allTargets.isEmpty()) {
             resetBreakState();
+            failCounts.clear();
             return;
         }
 
-        // Chỉ lấy các block ở tầng ngang cao nhất (highestY) để đào hết hàng đó trước khi xuống tầng dưới
+        // Đào sạch toàn bộ khối ở tầng ngang cao nhất (highestY) trước khi xuống tầng dưới
         final int targetLayerY = highestY;
         List<BlockPos> layerTargets = new ArrayList<>();
         for (BlockPos pos : allTargets) {
@@ -138,6 +151,15 @@ public class SculkCleanerClient implements ClientModInitializer {
                         targetPos,
                         Direction.UP
                 ));
+
+                int fails = failCounts.getOrDefault(targetPos, 0) + 1;
+                if (fails >= 4) {
+                    ignoredUntil.put(targetPos, now + 3000L);
+                    failCounts.remove(targetPos);
+                } else {
+                    failCounts.put(targetPos, fails);
+                }
+
                 instaBroken++;
                 if (instaBroken >= MAX_INSTA_BLOCKS_PER_TICK) {
                     client.player.swing(InteractionHand.MAIN_HAND);
