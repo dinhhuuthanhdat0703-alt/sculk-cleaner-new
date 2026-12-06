@@ -10,17 +10,26 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.AxeItem;
 import net.minecraft.world.item.HoeItem;
 import net.minecraft.world.item.Item;
-import net.minecraft.world.item.PickaxeItem;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import org.lwjgl.glfw.GLFW;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 public class SculkCleanerClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static boolean enabled = false;
     private static final int RADIUS = 4;
+    private static final int MAX_INSTA_BLOCKS_PER_TICK = 8;
+
+    private static BlockPos currentTarget = null;
+    private static float breakProgress = 0.0f;
 
     @Override
     public void onInitializeClient() {
@@ -34,9 +43,10 @@ public class SculkCleanerClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (toggleKey.consumeClick()) {
                 enabled = !enabled;
+                resetBreakState();
                 if (client.player != null) {
                     client.player.displayClientMessage(
-                            Component.literal("Sculk Cleaner: " + (enabled ? "§aBAT" : "§cTAT")),
+                            Component.literal("Auto Wood & Leaf: " + (enabled ? "§aBAT" : "§cTAT")),
                             true
                     );
                 }
@@ -44,54 +54,120 @@ public class SculkCleanerClient implements ClientModInitializer {
 
             if (enabled && client.player != null && client.level != null) {
                 runCleaner(client);
+            } else {
+                resetBreakState();
             }
         });
     }
 
+    private void resetBreakState() {
+        currentTarget = null;
+        breakProgress = 0.0f;
+    }
+
     private void runCleaner(Minecraft client) {
-        if (client.getConnection() == null) return;
+        if (client.getConnection() == null || client.player == null || client.level == null) return;
 
         Item heldItem = client.player.getMainHandItem().getItem();
-        if (!(heldItem instanceof HoeItem || heldItem instanceof PickaxeItem)) {
+        boolean isAxe = heldItem instanceof AxeItem;
+        boolean isHoe = heldItem instanceof HoeItem;
+
+        if (!isAxe && !isHoe) {
+            resetBreakState();
             return;
         }
 
         BlockPos playerPos = client.player.blockPosition();
-        int brokenThisTick = 0;
-        int maxBlocksPerTick = 3;
+        List<BlockPos> targets = new ArrayList<>();
 
         for (int x = -RADIUS; x <= RADIUS; x++) {
             for (int y = -RADIUS; y <= RADIUS; y++) {
                 for (int z = -RADIUS; z <= RADIUS; z++) {
-                    if (brokenThisTick >= maxBlocksPerTick) return;
-
-                    BlockPos targetPos = playerPos.offset(x, y, z);
-                    Block block = client.level.getBlockState(targetPos).getBlock();
-
-                    if (isSculkBlock(block)) {
-                        client.getConnection().send(new ServerboundPlayerActionPacket(
-                                ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
-                                targetPos,
-                                Direction.UP
-                        ));
-                        client.getConnection().send(new ServerboundPlayerActionPacket(
-                                ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
-                                targetPos,
-                                Direction.UP
-                        ));
-                        brokenThisTick++;
+                    BlockPos pos = playerPos.offset(x, y, z);
+                    BlockState state = client.level.getBlockState(pos);
+                    if (isValidTarget(state, isAxe, isHoe)) {
+                        targets.add(pos);
                     }
                 }
             }
         }
+
+        if (targets.isEmpty()) {
+            resetBreakState();
+            return;
+        }
+
+        targets.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
+
+        int instaBroken = 0;
+        for (BlockPos targetPos : targets) {
+            BlockState state = client.level.getBlockState(targetPos);
+            float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
+
+            if (speedPerTick >= 1.0f) {
+                client.getConnection().send(new ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                        targetPos,
+                        Direction.UP
+                ));
+                client.getConnection().send(new ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
+                        targetPos,
+                        Direction.UP
+                ));
+                instaBroken++;
+                if (instaBroken >= MAX_INSTA_BLOCKS_PER_TICK) {
+                    client.player.swing(InteractionHand.MAIN_HAND);
+                    return;
+                }
+            }
+        }
+
+        if (instaBroken > 0) {
+            client.player.swing(InteractionHand.MAIN_HAND);
+            resetBreakState();
+            return;
+        }
+
+        BlockPos targetPos = targets.get(0);
+        BlockState state = client.level.getBlockState(targetPos);
+        float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
+
+        if (speedPerTick <= 0.0f) {
+            resetBreakState();
+            return;
+        }
+
+        if (!targetPos.equals(currentTarget)) {
+            currentTarget = targetPos;
+            breakProgress = 0.0f;
+            client.getConnection().send(new ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                    targetPos,
+                    Direction.UP
+            ));
+        }
+
+        breakProgress += speedPerTick;
+        client.player.swing(InteractionHand.MAIN_HAND);
+
+        if (breakProgress >= 1.0f) {
+            client.getConnection().send(new ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
+                    targetPos,
+                    Direction.UP
+            ));
+            resetBreakState();
+        }
     }
 
-    private boolean isSculkBlock(Block block) {
-        return block == Blocks.SCULK ||
-               block == Blocks.SCULK_VEIN ||
-               block == Blocks.SCULK_CATALYST ||
-               block == Blocks.SCULK_SENSOR ||
-               block == Blocks.CALIBRATED_SCULK_SENSOR ||
-               block == Blocks.SCULK_SHRIEKER;
+    private boolean isValidTarget(BlockState state, boolean isAxe, boolean isHoe) {
+        if (isAxe) {
+            return state.is(BlockTags.LOGS);
+        }
+        if (isHoe) {
+            return state.is(BlockTags.LEAVES);
+        }
+        return false;
     }
 }
