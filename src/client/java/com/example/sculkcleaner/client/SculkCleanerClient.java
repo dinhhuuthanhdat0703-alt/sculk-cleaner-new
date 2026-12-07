@@ -29,9 +29,9 @@ import java.util.Map;
 public class SculkCleanerClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static boolean enabled = false;
-    private static final int RADIUS = 5;
-    private static final double MAX_REACH_SQR = 20.25; // 4.5 block tính từ tầm mắt (chuẩn giới hạn server 1.21.1)
-    private static final int MAX_INSTA_BLOCKS_PER_TICK = 3; // 60 block/giây, tránh bị server chặn gói tin
+    private static final int RADIUS = 6;
+    private static final double MAX_REACH_SQR = 36.0; // Tầm xa 6.0 block tính từ tầm mắt
+    private static final int MAX_INSTA_BLOCKS_PER_TICK = 8; // Tối đa 8 block/tick (160 block/giây)
 
     private static BlockPos currentTarget = null;
     private static float breakProgress = 0.0f;
@@ -72,6 +72,16 @@ public class SculkCleanerClient implements ClientModInitializer {
     private void resetBreakState() {
         currentTarget = null;
         breakProgress = 0.0f;
+    }
+
+    private void registerAttempt(BlockPos pos, long now, int threshold) {
+        int fails = failCounts.getOrDefault(pos, 0) + 1;
+        if (fails >= threshold) {
+            ignoredUntil.put(pos, now + 2000L);
+            failCounts.remove(pos);
+        } else {
+            failCounts.put(pos, fails);
+        }
     }
 
     private void runCleaner(Minecraft client) {
@@ -124,7 +134,7 @@ public class SculkCleanerClient implements ClientModInitializer {
             return;
         }
 
-        // Đào sạch toàn bộ khối ở tầng ngang cao nhất (highestY) trước khi xuống tầng dưới
+        // Luôn đào sạch toàn bộ block ở tầng ngang cao nhất (highestY) trước khi hạ xuống dưới
         final int targetLayerY = highestY;
         List<BlockPos> layerTargets = new ArrayList<>();
         for (BlockPos pos : allTargets) {
@@ -152,15 +162,9 @@ public class SculkCleanerClient implements ClientModInitializer {
                         Direction.UP
                 ));
 
-                int fails = failCounts.getOrDefault(targetPos, 0) + 1;
-                if (fails >= 4) {
-                    ignoredUntil.put(targetPos, now + 3000L);
-                    failCounts.remove(targetPos);
-                } else {
-                    failCounts.put(targetPos, fails);
-                }
-
+                registerAttempt(targetPos, now, 5);
                 instaBroken++;
+
                 if (instaBroken >= MAX_INSTA_BLOCKS_PER_TICK) {
                     client.player.swing(InteractionHand.MAIN_HAND);
                     resetBreakState();
@@ -175,6 +179,7 @@ public class SculkCleanerClient implements ClientModInitializer {
             return;
         }
 
+        // Chế độ đào tuần tự cho các block không vỡ 1 hit (như gỗ)
         BlockPos targetPos = layerTargets.get(0);
         BlockState state = client.level.getBlockState(targetPos);
         float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
@@ -203,7 +208,20 @@ public class SculkCleanerClient implements ClientModInitializer {
                     targetPos,
                     Direction.UP
             ));
+            registerAttempt(targetPos, now, 3);
             resetBreakState();
+
+            // Gối đầu gửi luôn gói START cho block kế tiếp trong cùng tick để không bị trễ nhịp
+            if (layerTargets.size() > 1) {
+                BlockPos nextPos = layerTargets.get(1);
+                currentTarget = nextPos;
+                breakProgress = 0.0f;
+                client.getConnection().send(new ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                        nextPos,
+                        Direction.UP
+                ));
+            }
         }
     }
 
