@@ -29,9 +29,10 @@ import java.util.Map;
 public class SculkCleanerClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static boolean enabled = false;
-    private static final int RADIUS = 6;
-    private static final double MAX_REACH_SQR = 36.0; // Tầm xa 6.0 block tính từ tầm mắt
-    private static final int MAX_INSTA_BLOCKS_PER_TICK = 8; // Tối đa 8 block/tick (160 block/giây)
+    private static final int RADIUS = 8;
+    private static final double MAX_REACH_SQR = 64.0; // Tầm xa 8.0 block tính từ tầm mắt
+    private static final int MAX_SCULK_PER_TICK = 12; // Nhanh gấp 1.5 lần trước đây (240 block/giây)
+    private static final int MAX_LEAVES_PER_TICK = 8; // Giữ nguyên tốc độ phá lá
 
     private static BlockPos currentTarget = null;
     private static float breakProgress = 0.0f;
@@ -101,8 +102,10 @@ public class SculkCleanerClient implements ClientModInitializer {
 
         BlockPos playerPos = client.player.blockPosition();
         Vec3 eyePos = client.player.getEyePosition();
-        List<BlockPos> allTargets = new ArrayList<>();
-        int highestY = Integer.MIN_VALUE;
+
+        List<BlockPos> sculkTargets = new ArrayList<>();
+        List<BlockPos> treeTargets = new ArrayList<>();
+        int highestTreeY = Integer.MIN_VALUE;
 
         for (int x = -RADIUS; x <= RADIUS; x++) {
             for (int y = -RADIUS; y <= RADIUS; y++) {
@@ -116,11 +119,18 @@ public class SculkCleanerClient implements ClientModInitializer {
                     if (dx * dx + dy * dy + dz * dz > MAX_REACH_SQR) continue;
 
                     BlockState state = client.level.getBlockState(pos);
-                    if (isValidTarget(state, isAxe, isHoe)) {
-                        allTargets.add(pos);
-                        if (pos.getY() > highestY) {
-                            highestY = pos.getY();
+                    if (isAxe && state.is(BlockTags.LOGS)) {
+                        treeTargets.add(pos);
+                        if (pos.getY() > highestTreeY) {
+                            highestTreeY = pos.getY();
                         }
+                    } else if (isHoe && state.is(BlockTags.LEAVES)) {
+                        treeTargets.add(pos);
+                        if (pos.getY() > highestTreeY) {
+                            highestTreeY = pos.getY();
+                        }
+                    } else if (isHoe && state.is(Blocks.SCULK)) {
+                        sculkTargets.add(pos);
                     } else {
                         failCounts.remove(pos);
                     }
@@ -128,29 +138,34 @@ public class SculkCleanerClient implements ClientModInitializer {
             }
         }
 
-        if (allTargets.isEmpty()) {
+        // Sculk đào tỏa tròn xung quanh người chơi; Gỗ và Lá chỉ lấy tầng cao nhất để đào từ trên xuống
+        List<BlockPos> activeTargets = new ArrayList<>(sculkTargets);
+        for (BlockPos pos : treeTargets) {
+            if (pos.getY() == highestTreeY) {
+                activeTargets.add(pos);
+            }
+        }
+
+        if (activeTargets.isEmpty()) {
             resetBreakState();
             failCounts.clear();
             return;
         }
 
-        // Luôn đào sạch toàn bộ block ở tầng ngang cao nhất (highestY) trước khi hạ xuống dưới
-        final int targetLayerY = highestY;
-        List<BlockPos> layerTargets = new ArrayList<>();
-        for (BlockPos pos : allTargets) {
-            if (pos.getY() == targetLayerY) {
-                layerTargets.add(pos);
-            }
-        }
+        activeTargets.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
 
-        layerTargets.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
+        int sculkBroken = 0;
+        int leavesBroken = 0;
 
-        int instaBroken = 0;
-        for (BlockPos targetPos : layerTargets) {
+        for (BlockPos targetPos : activeTargets) {
             BlockState state = client.level.getBlockState(targetPos);
             float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
 
             if (speedPerTick >= 1.0f) {
+                boolean isSculk = state.is(Blocks.SCULK);
+                if (isSculk && sculkBroken >= MAX_SCULK_PER_TICK) continue;
+                if (!isSculk && leavesBroken >= MAX_LEAVES_PER_TICK) continue;
+
                 client.getConnection().send(new ServerboundPlayerActionPacket(
                         ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
                         targetPos,
@@ -163,24 +178,26 @@ public class SculkCleanerClient implements ClientModInitializer {
                 ));
 
                 registerAttempt(targetPos, now, 5);
-                instaBroken++;
+                if (isSculk) {
+                    sculkBroken++;
+                } else {
+                    leavesBroken++;
+                }
 
-                if (instaBroken >= MAX_INSTA_BLOCKS_PER_TICK) {
-                    client.player.swing(InteractionHand.MAIN_HAND);
-                    resetBreakState();
-                    return;
+                if (sculkBroken >= MAX_SCULK_PER_TICK && (leavesBroken >= MAX_LEAVES_PER_TICK || treeTargets.isEmpty())) {
+                    break;
                 }
             }
         }
 
-        if (instaBroken > 0) {
+        if (sculkBroken > 0 || leavesBroken > 0) {
             client.player.swing(InteractionHand.MAIN_HAND);
             resetBreakState();
             return;
         }
 
-        // Chế độ đào tuần tự cho các block không vỡ 1 hit (như gỗ)
-        BlockPos targetPos = layerTargets.get(0);
+        // Chế độ đào tuần tự cho các block không vỡ 1 hit (như gỗ hoặc cuốc cấp thấp)
+        BlockPos targetPos = activeTargets.get(0);
         BlockState state = client.level.getBlockState(targetPos);
         float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
 
@@ -211,9 +228,8 @@ public class SculkCleanerClient implements ClientModInitializer {
             registerAttempt(targetPos, now, 3);
             resetBreakState();
 
-            // Gối đầu gửi luôn gói START cho block kế tiếp trong cùng tick để không bị trễ nhịp
-            if (layerTargets.size() > 1) {
-                BlockPos nextPos = layerTargets.get(1);
+            if (activeTargets.size() > 1) {
+                BlockPos nextPos = activeTargets.get(1);
                 currentTarget = nextPos;
                 breakProgress = 0.0f;
                 client.getConnection().send(new ServerboundPlayerActionPacket(
@@ -223,15 +239,5 @@ public class SculkCleanerClient implements ClientModInitializer {
                 ));
             }
         }
-    }
-
-    private boolean isValidTarget(BlockState state, boolean isAxe, boolean isHoe) {
-        if (isAxe) {
-            return state.is(BlockTags.LOGS);
-        }
-        if (isHoe) {
-            return state.is(BlockTags.LEAVES) || state.is(Blocks.SCULK);
-        }
-        return false;
     }
 }
