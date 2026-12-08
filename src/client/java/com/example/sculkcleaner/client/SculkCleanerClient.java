@@ -29,10 +29,14 @@ import java.util.Map;
 public class SculkCleanerClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static boolean enabled = false;
-    private static final int RADIUS = 8;
-    private static final double MAX_REACH_SQR = 64.0; // Tầm xa 8.0 block tính từ tầm mắt
-    private static final int MAX_SCULK_PER_TICK = 12; // Nhanh gấp 1.5 lần trước đây (240 block/giây)
-    private static final int MAX_LEAVES_PER_TICK = 8; // Giữ nguyên tốc độ phá lá
+
+    private static final int SCULK_RADIUS = 8;
+    private static final double SCULK_REACH_SQR = 64.0; // Tầm xa 8.0 block cho Sculk
+    private static final int TREE_RADIUS = 5;
+    private static final double TREE_REACH_SQR = 25.0;  // Tầm xa 5.0 block chuẩn server cho Gỗ & Lá
+
+    private static final int MAX_SCULK_PER_TICK = 12;   // 240 khối Sculk/giây
+    private static final int MAX_LEAVES_PER_TICK = 8;   // 160 khối Lá/giây
 
     private static BlockPos currentTarget = null;
     private static float breakProgress = 0.0f;
@@ -75,10 +79,10 @@ public class SculkCleanerClient implements ClientModInitializer {
         breakProgress = 0.0f;
     }
 
-    private void registerAttempt(BlockPos pos, long now, int threshold) {
+    private void registerAttempt(BlockPos pos, long now, int threshold, long cooldownMs) {
         int fails = failCounts.getOrDefault(pos, 0) + 1;
         if (fails >= threshold) {
-            ignoredUntil.put(pos, now + 2000L);
+            ignoredUntil.put(pos, now + cooldownMs);
             failCounts.remove(pos);
         } else {
             failCounts.put(pos, fails);
@@ -107,30 +111,39 @@ public class SculkCleanerClient implements ClientModInitializer {
         List<BlockPos> treeTargets = new ArrayList<>();
         int highestTreeY = Integer.MIN_VALUE;
 
-        for (int x = -RADIUS; x <= RADIUS; x++) {
-            for (int y = -RADIUS; y <= RADIUS; y++) {
-                for (int z = -RADIUS; z <= RADIUS; z++) {
+        int scanRadius = isHoe ? SCULK_RADIUS : TREE_RADIUS;
+
+        for (int x = -scanRadius; x <= scanRadius; x++) {
+            for (int y = -scanRadius; y <= scanRadius; y++) {
+                for (int z = -scanRadius; z <= scanRadius; z++) {
                     BlockPos pos = playerPos.offset(x, y, z);
                     if (ignoredUntil.containsKey(pos)) continue;
 
                     double dx = (pos.getX() + 0.5) - eyePos.x;
                     double dy = (pos.getY() + 0.5) - eyePos.y;
                     double dz = (pos.getZ() + 0.5) - eyePos.z;
-                    if (dx * dx + dy * dy + dz * dz > MAX_REACH_SQR) continue;
+                    double distSqr = dx * dx + dy * dy + dz * dz;
 
                     BlockState state = client.level.getBlockState(pos);
+
                     if (isAxe && state.is(BlockTags.LOGS)) {
-                        treeTargets.add(pos);
-                        if (pos.getY() > highestTreeY) {
-                            highestTreeY = pos.getY();
+                        if (distSqr <= TREE_REACH_SQR) {
+                            treeTargets.add(pos);
+                            if (pos.getY() > highestTreeY) {
+                                highestTreeY = pos.getY();
+                            }
                         }
                     } else if (isHoe && state.is(BlockTags.LEAVES)) {
-                        treeTargets.add(pos);
-                        if (pos.getY() > highestTreeY) {
-                            highestTreeY = pos.getY();
+                        if (distSqr <= TREE_REACH_SQR) {
+                            treeTargets.add(pos);
+                            if (pos.getY() > highestTreeY) {
+                                highestTreeY = pos.getY();
+                            }
                         }
                     } else if (isHoe && state.is(Blocks.SCULK)) {
-                        sculkTargets.add(pos);
+                        if (distSqr <= SCULK_REACH_SQR) {
+                            sculkTargets.add(pos);
+                        }
                     } else {
                         failCounts.remove(pos);
                     }
@@ -138,7 +151,7 @@ public class SculkCleanerClient implements ClientModInitializer {
             }
         }
 
-        // Sculk đào tỏa tròn xung quanh người chơi; Gỗ và Lá chỉ lấy tầng cao nhất để đào từ trên xuống
+        // Sculk đào tỏa tròn xung quanh; Gỗ & Lá lấy tầng cao nhất trong tầm với để dọn từ trên xuống
         List<BlockPos> activeTargets = new ArrayList<>(sculkTargets);
         for (BlockPos pos : treeTargets) {
             if (pos.getY() == highestTreeY) {
@@ -177,7 +190,7 @@ public class SculkCleanerClient implements ClientModInitializer {
                         Direction.UP
                 ));
 
-                registerAttempt(targetPos, now, 5);
+                registerAttempt(targetPos, now, 4, 4000L);
                 if (isSculk) {
                     sculkBroken++;
                 } else {
@@ -196,7 +209,7 @@ public class SculkCleanerClient implements ClientModInitializer {
             return;
         }
 
-        // Chế độ đào tuần tự cho các block không vỡ 1 hit (như gỗ hoặc cuốc cấp thấp)
+        // Đào tuần tự tốc độ tối đa cho Gỗ (hoặc Lá khi dùng cuốc cấp thấp)
         BlockPos targetPos = activeTargets.get(0);
         BlockState state = client.level.getBlockState(targetPos);
         float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
@@ -225,7 +238,8 @@ public class SculkCleanerClient implements ClientModInitializer {
                     targetPos,
                     Direction.UP
             ));
-            registerAttempt(targetPos, now, 3);
+            // Nếu sau 1 chu kỳ đào đầy đủ mà khối vẫn không vỡ (ngoài tầm server), bỏ qua ngay 5 giây
+            registerAttempt(targetPos, now, 1, 5000L);
             resetBreakState();
 
             if (activeTargets.size() > 1) {
