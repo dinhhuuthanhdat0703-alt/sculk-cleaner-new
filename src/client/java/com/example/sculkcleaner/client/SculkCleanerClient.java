@@ -22,26 +22,19 @@ import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 public class SculkCleanerClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static boolean enabled = false;
 
-    private static final int SCULK_RADIUS = 8;
-    private static final double SCULK_REACH_SQR = 64.0; // Tầm xa 8.0 block cho Sculk
-    private static final int TREE_RADIUS = 5;
-    private static final double TREE_REACH_SQR = 25.0;  // Tầm xa 5.0 block chuẩn server cho Gỗ & Lá
-
-    private static final int MAX_SCULK_PER_TICK = 12;   // 240 khối Sculk/giây
-    private static final int MAX_LEAVES_PER_TICK = 8;   // 160 khối Lá/giây
+    private static final int RADIUS = 6;                      // Tăng thêm 2 block (4 -> 6)
+    private static final double MAX_REACH_SQR = 36.0;         // Tầm xa 6.0 block tính từ tầm mắt
+    private static final int MAX_INSTA_BLOCKS_PER_TICK = 16;  // Gấp đôi tốc độ cũ (8 -> 16 block/tick = 320 block/giây)
+    private static final float BREAK_SPEED_MULTIPLIER = 2.0f; // Gấp đôi tốc độ chặt gỗ
 
     private static BlockPos currentTarget = null;
     private static float breakProgress = 0.0f;
-    private static final Map<BlockPos, Integer> failCounts = new HashMap<>();
-    private static final Map<BlockPos, Long> ignoredUntil = new HashMap<>();
 
     @Override
     public void onInitializeClient() {
@@ -56,8 +49,6 @@ public class SculkCleanerClient implements ClientModInitializer {
             while (toggleKey.consumeClick()) {
                 enabled = !enabled;
                 resetBreakState();
-                failCounts.clear();
-                ignoredUntil.clear();
                 if (client.player != null) {
                     client.player.displayClientMessage(
                             Component.literal("Auto Miner: " + (enabled ? "§aBAT" : "§cTAT")),
@@ -79,16 +70,6 @@ public class SculkCleanerClient implements ClientModInitializer {
         breakProgress = 0.0f;
     }
 
-    private void registerAttempt(BlockPos pos, long now, int threshold, long cooldownMs) {
-        int fails = failCounts.getOrDefault(pos, 0) + 1;
-        if (fails >= threshold) {
-            ignoredUntil.put(pos, now + cooldownMs);
-            failCounts.remove(pos);
-        } else {
-            failCounts.put(pos, fails);
-        }
-    }
-
     private void runCleaner(Minecraft client) {
         if (client.getConnection() == null || client.player == null || client.level == null) return;
 
@@ -101,84 +82,42 @@ public class SculkCleanerClient implements ClientModInitializer {
             return;
         }
 
-        long now = System.currentTimeMillis();
-        ignoredUntil.entrySet().removeIf(entry -> now > entry.getValue());
-
         BlockPos playerPos = client.player.blockPosition();
         Vec3 eyePos = client.player.getEyePosition();
+        List<BlockPos> targets = new ArrayList<>();
 
-        List<BlockPos> sculkTargets = new ArrayList<>();
-        List<BlockPos> treeTargets = new ArrayList<>();
-        int highestTreeY = Integer.MIN_VALUE;
-
-        int scanRadius = isHoe ? SCULK_RADIUS : TREE_RADIUS;
-
-        for (int x = -scanRadius; x <= scanRadius; x++) {
-            for (int y = -scanRadius; y <= scanRadius; y++) {
-                for (int z = -scanRadius; z <= scanRadius; z++) {
+        for (int x = -RADIUS; x <= RADIUS; x++) {
+            for (int y = -RADIUS; y <= RADIUS; y++) {
+                for (int z = -RADIUS; z <= RADIUS; z++) {
                     BlockPos pos = playerPos.offset(x, y, z);
-                    if (ignoredUntil.containsKey(pos)) continue;
 
                     double dx = (pos.getX() + 0.5) - eyePos.x;
                     double dy = (pos.getY() + 0.5) - eyePos.y;
                     double dz = (pos.getZ() + 0.5) - eyePos.z;
-                    double distSqr = dx * dx + dy * dy + dz * dz;
+                    if (dx * dx + dy * dy + dz * dz > MAX_REACH_SQR) continue;
 
                     BlockState state = client.level.getBlockState(pos);
-
-                    if (isAxe && state.is(BlockTags.LOGS)) {
-                        if (distSqr <= TREE_REACH_SQR) {
-                            treeTargets.add(pos);
-                            if (pos.getY() > highestTreeY) {
-                                highestTreeY = pos.getY();
-                            }
-                        }
-                    } else if (isHoe && state.is(BlockTags.LEAVES)) {
-                        if (distSqr <= TREE_REACH_SQR) {
-                            treeTargets.add(pos);
-                            if (pos.getY() > highestTreeY) {
-                                highestTreeY = pos.getY();
-                            }
-                        }
-                    } else if (isHoe && state.is(Blocks.SCULK)) {
-                        if (distSqr <= SCULK_REACH_SQR) {
-                            sculkTargets.add(pos);
-                        }
-                    } else {
-                        failCounts.remove(pos);
+                    if (isValidTarget(state, isAxe, isHoe)) {
+                        targets.add(pos);
                     }
                 }
             }
         }
 
-        // Sculk đào tỏa tròn xung quanh; Gỗ & Lá lấy tầng cao nhất trong tầm với để dọn từ trên xuống
-        List<BlockPos> activeTargets = new ArrayList<>(sculkTargets);
-        for (BlockPos pos : treeTargets) {
-            if (pos.getY() == highestTreeY) {
-                activeTargets.add(pos);
-            }
-        }
-
-        if (activeTargets.isEmpty()) {
+        if (targets.isEmpty()) {
             resetBreakState();
-            failCounts.clear();
             return;
         }
 
-        activeTargets.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
+        targets.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
 
-        int sculkBroken = 0;
-        int leavesBroken = 0;
-
-        for (BlockPos targetPos : activeTargets) {
+        // Phá tức thì tốc độ tối đa (16 block/tick) cho Lá và Sculk
+        int instaBroken = 0;
+        for (BlockPos targetPos : targets) {
             BlockState state = client.level.getBlockState(targetPos);
             float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
 
             if (speedPerTick >= 1.0f) {
-                boolean isSculk = state.is(Blocks.SCULK);
-                if (isSculk && sculkBroken >= MAX_SCULK_PER_TICK) continue;
-                if (!isSculk && leavesBroken >= MAX_LEAVES_PER_TICK) continue;
-
                 client.getConnection().send(new ServerboundPlayerActionPacket(
                         ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
                         targetPos,
@@ -189,28 +128,23 @@ public class SculkCleanerClient implements ClientModInitializer {
                         targetPos,
                         Direction.UP
                 ));
-
-                registerAttempt(targetPos, now, 4, 4000L);
-                if (isSculk) {
-                    sculkBroken++;
-                } else {
-                    leavesBroken++;
-                }
-
-                if (sculkBroken >= MAX_SCULK_PER_TICK && (leavesBroken >= MAX_LEAVES_PER_TICK || treeTargets.isEmpty())) {
-                    break;
+                instaBroken++;
+                if (instaBroken >= MAX_INSTA_BLOCKS_PER_TICK) {
+                    client.player.swing(InteractionHand.MAIN_HAND);
+                    resetBreakState();
+                    return;
                 }
             }
         }
 
-        if (sculkBroken > 0 || leavesBroken > 0) {
+        if (instaBroken > 0) {
             client.player.swing(InteractionHand.MAIN_HAND);
             resetBreakState();
             return;
         }
 
-        // Đào tuần tự tốc độ tối đa cho Gỗ (hoặc Lá khi dùng cuốc cấp thấp)
-        BlockPos targetPos = activeTargets.get(0);
+        // Chặt gỗ (hoặc đào bằng cuốc cấp thấp) với tốc độ nhân đôi
+        BlockPos targetPos = targets.get(0);
         BlockState state = client.level.getBlockState(targetPos);
         float speedPerTick = state.getDestroyProgress(client.player, client.level, targetPos);
 
@@ -229,7 +163,7 @@ public class SculkCleanerClient implements ClientModInitializer {
             ));
         }
 
-        breakProgress += speedPerTick;
+        breakProgress += speedPerTick * BREAK_SPEED_MULTIPLIER;
         client.player.swing(InteractionHand.MAIN_HAND);
 
         if (breakProgress >= 1.0f) {
@@ -238,12 +172,10 @@ public class SculkCleanerClient implements ClientModInitializer {
                     targetPos,
                     Direction.UP
             ));
-            // Nếu sau 1 chu kỳ đào đầy đủ mà khối vẫn không vỡ (ngoài tầm server), bỏ qua ngay 5 giây
-            registerAttempt(targetPos, now, 1, 5000L);
             resetBreakState();
 
-            if (activeTargets.size() > 1) {
-                BlockPos nextPos = activeTargets.get(1);
+            if (targets.size() > 1) {
+                BlockPos nextPos = targets.get(1);
                 currentTarget = nextPos;
                 breakProgress = 0.0f;
                 client.getConnection().send(new ServerboundPlayerActionPacket(
@@ -253,5 +185,15 @@ public class SculkCleanerClient implements ClientModInitializer {
                 ));
             }
         }
+    }
+
+    private boolean isValidTarget(BlockState state, boolean isAxe, boolean isHoe) {
+        if (isAxe) {
+            return state.is(BlockTags.LOGS);
+        }
+        if (isHoe) {
+            return state.is(BlockTags.LEAVES) || state.is(Blocks.SCULK);
+        }
+        return false;
     }
 }
