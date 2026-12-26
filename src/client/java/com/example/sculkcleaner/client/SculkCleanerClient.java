@@ -28,10 +28,11 @@ public class SculkCleanerClient implements ClientModInitializer {
     private static KeyMapping toggleKey;
     private static boolean enabled = false;
 
-    private static final int RADIUS = 6;                      // Tăng thêm 2 block (4 -> 6)
+    private static final int RADIUS = 6;                      // Phạm vi hiện tại cho Lá & Sculk
+    private static final int WOOD_RADIUS = 6;                 // Bán kính ngang (X, Z) cho Gỗ (đổi thành 3 nếu muốn đúng ô 6x6)
     private static final double MAX_REACH_SQR = 36.0;         // Tầm xa 6.0 block tính từ tầm mắt
-    private static final int MAX_INSTA_BLOCKS_PER_TICK = 16;  // Gấp đôi tốc độ cũ (8 -> 16 block/tick = 320 block/giây)
-    private static final float BREAK_SPEED_MULTIPLIER = 2.0f; // Gấp đôi tốc độ chặt gỗ
+    private static final int MAX_INSTA_BLOCKS_PER_TICK = 16;  // Tốc độ Lá & Sculk (320 block/giây)
+    private static final float BREAK_SPEED_MULTIPLIER = 2.0f; // Tốc độ chặt Gỗ nhân đôi
 
     private static BlockPos currentTarget = null;
     private static float breakProgress = 0.0f;
@@ -84,32 +85,71 @@ public class SculkCleanerClient implements ClientModInitializer {
 
         BlockPos playerPos = client.player.blockPosition();
         Vec3 eyePos = client.player.getEyePosition();
-        List<BlockPos> targets = new ArrayList<>();
+        List<BlockPos> targets;
 
-        for (int x = -RADIUS; x <= RADIUS; x++) {
-            for (int y = -RADIUS; y <= RADIUS; y++) {
-                for (int z = -RADIUS; z <= RADIUS; z++) {
-                    BlockPos pos = playerPos.offset(x, y, z);
+        if (isAxe) {
+            List<BlockPos> upperOrSameLogs = new ArrayList<>();
+            List<BlockPos> lowerLogs = new ArrayList<>();
 
-                    double dx = (pos.getX() + 0.5) - eyePos.x;
-                    double dy = (pos.getY() + 0.5) - eyePos.y;
-                    double dz = (pos.getZ() + 0.5) - eyePos.z;
-                    if (dx * dx + dy * dy + dz * dz > MAX_REACH_SQR) continue;
+            for (int x = -WOOD_RADIUS; x <= WOOD_RADIUS; x++) {
+                for (int y = -RADIUS; y <= RADIUS; y++) {
+                    for (int z = -WOOD_RADIUS; z <= WOOD_RADIUS; z++) {
+                        BlockPos pos = playerPos.offset(x, y, z);
 
-                    BlockState state = client.level.getBlockState(pos);
-                    if (isValidTarget(state, isAxe, isHoe)) {
-                        targets.add(pos);
+                        double dx = (pos.getX() + 0.5) - eyePos.x;
+                        double dy = (pos.getY() + 0.5) - eyePos.y;
+                        double dz = (pos.getZ() + 0.5) - eyePos.z;
+                        if (dx * dx + dy * dy + dz * dz > MAX_REACH_SQR) continue;
+
+                        BlockState state = client.level.getBlockState(pos);
+                        if (state.is(BlockTags.LOGS)) {
+                            if (pos.getY() >= playerPos.getY()) {
+                                upperOrSameLogs.add(pos);
+                            } else {
+                                lowerLogs.add(pos);
+                            }
+                        }
                     }
                 }
             }
+
+            // Đào hết gỗ ngang chân và trên nhân vật trước, hết sạch mới đào xuống dưới
+            if (!upperOrSameLogs.isEmpty()) {
+                upperOrSameLogs.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
+                targets = upperOrSameLogs;
+            } else {
+                lowerLogs.sort(Comparator
+                        .comparingInt((BlockPos pos) -> pos.getY()).reversed()
+                        .thenComparingDouble(pos -> pos.distSqr(playerPos)));
+                targets = lowerLogs;
+            }
+        } else {
+            // Giữ nguyên hoàn toàn khả năng đào Lá và Sculk khi cầm Cuốc
+            targets = new ArrayList<>();
+            for (int x = -RADIUS; x <= RADIUS; x++) {
+                for (int y = -RADIUS; y <= RADIUS; y++) {
+                    for (int z = -RADIUS; z <= RADIUS; z++) {
+                        BlockPos pos = playerPos.offset(x, y, z);
+
+                        double dx = (pos.getX() + 0.5) - eyePos.x;
+                        double dy = (pos.getY() + 0.5) - eyePos.y;
+                        double dz = (pos.getZ() + 0.5) - eyePos.z;
+                        if (dx * dx + dy * dy + dz * dz > MAX_REACH_SQR) continue;
+
+                        BlockState state = client.level.getBlockState(pos);
+                        if (state.is(BlockTags.LEAVES) || state.is(Blocks.SCULK)) {
+                            targets.add(pos);
+                        }
+                    }
+                }
+            }
+            targets.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
         }
 
         if (targets.isEmpty()) {
             resetBreakState();
             return;
         }
-
-        targets.sort(Comparator.comparingDouble(pos -> pos.distSqr(playerPos)));
 
         // Phá tức thì tốc độ tối đa (16 block/tick) cho Lá và Sculk
         int instaBroken = 0;
@@ -185,15 +225,5 @@ public class SculkCleanerClient implements ClientModInitializer {
                 ));
             }
         }
-    }
-
-    private boolean isValidTarget(BlockState state, boolean isAxe, boolean isHoe) {
-        if (isAxe) {
-            return state.is(BlockTags.LOGS);
-        }
-        if (isHoe) {
-            return state.is(BlockTags.LEAVES) || state.is(Blocks.SCULK);
-        }
-        return false;
     }
 }
